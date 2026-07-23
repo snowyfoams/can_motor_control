@@ -216,7 +216,34 @@ Hardware ladder:
 
 ---
 
-## 6. Files
+## 6. Phase 3 — crawl integration (implemented, offline-validated)
+
+`crawl_dog5_hw.py` now opens the IMU automatically (`--no-imu` to skip):
+
+- **Display**: `rp=(roll,pitch)` on the 2 Hz `[legs]` line, ` STALE` tag.
+- **Tip-over abort** (run stop): |roll| or |pitch| > 25° for 3 consecutive
+  fresh samples → `stop_reason` → soft stop, with the gait context
+  prefixed. Same thresholds as the stand script.
+- **Lean watch** (step abort, the "roll feedback" of the plan): during
+  LIFT/SWING (3-leg support) the attitude at liftoff is baselined; a
+  measured tilt *change* > **6°** for 3 consecutive fresh samples calls the
+  planner's `_begin_abort` — the same graceful reload + recenter path as
+  the drag watch, **not** a run stop. Rationale: the encoder-based support
+  triangle assumes rigid geometry, but Phase 1 proved the body tilts well
+  beyond it (~1° sag, ~4° transients); the IMU sees the real lean toward
+  the airborne corner.
+- **Unload verification deliberately left to the tau gate**: the plan's
+  original "roll closes the weight-shift loop" idea predates the
+  measured-load UNLOAD gate + force-feedback extra shift, which measure
+  foot load *directly*. Roll would be a redundant, indirect proxy there.
+- **Rate damping deferred**: no oscillation observed anywhere in Phase 1/2
+  data — nothing to damp, nothing to tune against. Revisit if HOLD or
+  crawl ever shows body oscillation.
+- Crawl offline self-test passes unchanged.
+
+---
+
+## 7. Files
 
 | File | Role |
 |---|---|
