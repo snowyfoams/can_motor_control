@@ -132,6 +132,34 @@ def pace(deadline: float) -> float:
     return 0.0
 
 
+def flush_rx(bus: "can.BusABC", settle_s: float = 0.05) -> int:
+    """Drop every frame already sitting in the RX queue, then keep draining for
+    `settle_s` so in-flight stragglers (a reply to the previous process's last
+    command is still on the wire when this process opens the socket) are caught
+    too. Returns the number of frames dropped. Never raises.
+
+    Run this before the first poll() of a run: a stale reply from a previous
+    run would otherwise be matched against THIS run's first request (the
+    command-byte check catches a mismatched command, but a stale reply to the
+    same command byte is indistinguishable) and its telemetry would seed the
+    loop with dead data.
+    """
+    dropped = 0
+    deadline = time.perf_counter() + settle_s
+    while True:
+        try:
+            msg = bus.recv(timeout=0.0)
+        except Exception:
+            break
+        if msg is not None:
+            dropped += 1
+            continue
+        if time.perf_counter() >= deadline:
+            break
+        time.sleep(0.002)
+    return dropped
+
+
 # ---------------------------------------------------------------------------
 # RoundRobinBus -- non-blocking send/match layer
 # ---------------------------------------------------------------------------
@@ -514,6 +542,12 @@ class MotorBus:
         else:
             self._bus = bus
             self._owns_bus = False               # injected bus: caller closes it
+        # A previous run's leftover replies (crash paths never reach the
+        # stop_all() drain) must not be matched against this run's requests.
+        n_stale = flush_rx(self._bus)
+        if n_stale:
+            print(f"[motorbus] dropped {n_stale} stale RX frame(s) from a "
+                  "previous run")
         self._rr = RoundRobinBus(self._bus, self.ids)
         self.dirs = {mid: 1 for mid in self.ids}
         if dirs:
@@ -600,6 +634,12 @@ class MotorBus:
     def poll(self) -> int:
         """Drain RX, refresh telemetry. Call once per slot."""
         return self._rr.poll()
+
+    def flush_rx(self, settle_s: float = 0.05) -> int:
+        """Drop everything in the RX queue WITHOUT matching or telemetry
+        (see module-level flush_rx). __init__ already ran one; call again
+        only to discard replies deliberately, e.g. after an abort."""
+        return flush_rx(self._bus, settle_s)
 
     def slot(self, rate_hz: float) -> float:
         """Per-motor slot period: 1/(rate_hz * n_motors)."""
@@ -825,6 +865,15 @@ if __name__ == "__main__":
     _r = MotorRecord()
     RoundRobinBus._telemetry(_r, bytes([CMD_SET_ZERO, 0, 0, 0, 0, 0, 0xFF, 0xFF]))
     assert _r.encoder_offset == 65535
+
+    # flush_rx drains a pre-loaded queue and returns the count
+    class _FakeBus:
+        def __init__(self, frames):
+            self._frames = list(frames)
+        def recv(self, timeout=0.0):
+            return self._frames.pop(0) if self._frames else None
+    assert flush_rx(_FakeBus(["stale"] * 3), settle_s=0.0) == 3
+    assert flush_rx(_FakeBus([]), settle_s=0.0) == 0
 
     # gains resolved from config.py (single source, no new copy)
     assert TORQUE_GAIN == config.torque_gain
