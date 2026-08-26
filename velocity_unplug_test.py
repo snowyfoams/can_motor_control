@@ -80,7 +80,7 @@ def main():
                    help="spin direction (+1 or -1)")
     p.add_argument("--iq-limit", type=int, default=100,
                    help="current limit for the speed loop, raw (keep modest)")
-    p.add_argument("--rate-hz", type=float, default=600.0, help="command stream rate")
+    p.add_argument("--rate-hz", type=float, default=8000, help="command stream rate")
     args = p.parse_args()
 
     speed_cmd = int(args.speed_dps * param.vel_gain * args.dir)  # output dps -> LSB
@@ -91,6 +91,15 @@ def main():
     motor = LKMotor(motor_id=args.motor_id)
     dt = 1.0 / args.rate_hz
     fail_streak = 0
+    # Phase 2 achieved-rate tracking (defined here so the finally summary is safe
+    # even if we abort during Phase 1). Timestamps are reset when Phase 2 starts.
+    cur_hz = 0.0                 # last computed windowed rate, for live display
+    win_count = 0                # iterations in the current display window
+    win_start = time.time()      # wall-clock start of the current window
+    total_count = 0              # iterations since Phase 2 began (for avg)
+    total_start = win_start      # Phase 2 start time (for avg)
+    min_hz = float("inf")        # min/max over completed windows
+    max_hz = 0.0
     try:
         # ----- Phase 1: torque=0, wait for the user to power on and type 'y' -----
         if not wait_for_go(motor, dt):
@@ -108,6 +117,7 @@ def main():
         print(f"\n[Phase 2] motor state now 0x{(state if state is not None else 0):02x}. "
               "Velocity command LIVE -- UNPLUG the CAN cable and watch the motor.")
         print("          Replug then Ctrl-C to stop.\n")
+        win_start = total_start = time.time()   # start the rate clock at Phase 2
         while True:
             t0 = time.time()
             try:
@@ -123,15 +133,31 @@ def main():
                     print(f"  still failing ({fail_streak} sends)...")
                 res = None
 
+            # measure the achieved loop rate over a ~0.5 s rolling window
+            win_count += 1
+            total_count += 1
+            if t0 - win_start >= 0.5:
+                cur_hz = win_count / (t0 - win_start)
+                min_hz = min(min_hz, cur_hz)
+                max_hz = max(max_hz, cur_hz)
+                win_count = 0
+                win_start = t0
+
             if res is not None:
                 _temp, _iq, spd_raw, _enc = res
                 print(f"  cmd {args.speed_dps:+.0f} dps | "
-                      f"measured {spd_raw / param.vel_state_gain:+6.1f} dps", end="\r")
+                      f"measured {spd_raw / param.vel_state_gain:+6.1f} dps | "
+                      f"{cur_hz:6.0f} Hz", end="\r")
             time.sleep(max(0.0, dt - (time.time() - t0)))
 
     except KeyboardInterrupt:
         print("\nStopping.")
     finally:
+        if total_count > 0:
+            avg_hz = total_count / max(1e-9, time.time() - total_start)
+            lo = 0.0 if min_hz == float("inf") else min_hz
+            print(f"Loop rate: target {args.rate_hz:.0f} Hz | "
+                  f"avg {avg_hz:.0f}  min {lo:.0f}  max {max_hz:.0f} Hz")
         print("Cleanup: torque 0, motor_stop, release.")
         try:
             motor.torque_loop_control(0)

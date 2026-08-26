@@ -411,9 +411,9 @@ class LKMotor:
         Note: on this LK firmware the running state reads 0x30 (the protocol doc
         lists it as 0x00); only 0x10 means stopped. The MCU-side comms watchdog
         latches the input-signal-timeout flag (error bit 7, 0x80) if it trips at
-        power-on; this may not clear via 0x9B alone -- use clear_fault_and_restart()
-        to attempt an over-CAN recovery (clear + restart) before resorting to a
-        power cycle.
+        power-on; that latch clears over CAN with 0x9B + 0x88 (no power cycle) --
+        use motorbus.MotorBus.recover() (or arm_motors) for the non-blocking,
+        multi-motor form.
 
         Returns:
             Optional[int]: the motorState read before any start (0x10 stopped,
@@ -431,18 +431,20 @@ class LKMotor:
 
     def clear_fault_and_restart(self) -> Optional[bool]:
         """
-        Try to recover the motor from a tripped MCU comms watchdog over CAN, so a
-        physical power cycle is not needed.
+        DEPRECATED (single-motor only) -- prefer motorbus.MotorBus.recover(),
+        which runs this minimal ladder non-blocking on a shared multi-motor bus.
+        The blocking reads here discard other motors' frames (_receive_response),
+        so this is safe only with one motor on the bus.
 
-        The MCU-side watchdog enters protect mode after ~500 ms with no command and
-        latches the input-signal-timeout flag (error bit 7, 0x80). Because the timer
-        starts at power-on, it trips before the host can connect. Call this once at
-        startup (after power-on) to attempt recovery without cutting power:
+        Recover the motor from a tripped input-signal-lost latch over CAN, so a
+        physical power cycle is not needed. t7_recover_no_powercycle.py measured
+        that the input-lost latch (error bit 7, 0x80) clears over CAN with the
+        minimal sequence clear + run -- no 0x80 shutdown step. Call once at
+        startup (after power-on):
 
             1. read status-1 (0x9A) to see the current error byte,
             2. clear error flags (0x9B),
-            3. restart the motor: shutdown (0x80) then run (0x88) -- shutdown also
-               drops any latched previous command,
+            3. run the motor (0x88),
             4. re-read status-1 and report whether the 0x80 flag cleared.
 
         Returns:
@@ -455,7 +457,6 @@ class LKMotor:
         if self.read_motor_status_1() is None:
             return None
         self.clear_error_flags()
-        self.motor_shutdown()
         self.motor_run()
         status = self.read_motor_status_1()
         if status is None:
@@ -469,8 +470,8 @@ class LKMotor:
 
         The motor stays limp (no motion); the only purpose is to feed the MCU-side
         comms watchdog, which any received command resets. Fire-and-forget (no
-        blocking read) so it can be streamed fast during power-on -- see the
-        module-level prime_watchdog(). [0xA1] + 7x0x00 encodes iq = 0.
+        blocking read) so it can be streamed fast during power-on -- see
+        motorbus.MotorBus.arm() / hold() (or the legacy prime_watchdog()). [0xA1] + 7x0x00 encodes iq = 0.
         """
 
         self._send_command(0xA1)
@@ -770,18 +771,27 @@ class LKMotor:
 def prime_watchdog(motors, rate_hz: float = 50.0,
                    timeout_s: Optional[float] = None, verbose: bool = True) -> bool:
     """
+    DEPRECATED -- superseded by motorbus.MotorBus.arm() (and arm_motors()).
+
+    Kept only so existing importers still run. Its original premise below is now
+    known to be too strong: t7_recover_no_powercycle.py proved the input-lost
+    latch (0x80) CAN be cleared over CAN with 0x9B + 0x88, so no power cycle is
+    required and priming-before-power-on is no longer necessary. New code should
+    use MotorBus.arm(), which streams zero torque + runs the minimal recovery
+    ladder non-blocking across all motors.
+
     Keep the motor MCU's comms watchdog from tripping through power-on.
 
     CALL THIS AT THE START OF EVERY SCRIPT (after building the motor(s), before
     motor_run / the control loop), THEN switch on motor power.
 
-    Why it is needed: the watchdog is implemented in the motor MCU firmware. It
-    enters protect mode ~500 ms after power-on if no command has arrived, and the
-    trip LATCHES the input-signal-timeout flag (status-1 error bit 7, 0x80). That
-    latch CANNOT be cleared over CAN (LKMotor.clear_fault_and_restart() returns
-    False) -- only a physical power cycle clears it. Because the timer starts at
-    power-on, the host cannot connect fast enough after the fact, so a command must
-    already be streaming when power is applied.
+    Why it was thought needed: the watchdog is implemented in the motor MCU
+    firmware. It enters protect mode ~500 ms after power-on if no command has
+    arrived, and the trip LATCHES the input-signal-timeout flag (status-1 error
+    bit 7, 0x80). This latch CAN be cleared over CAN with 0x9B + 0x88 (clear +
+    run; see motorbus.MotorBus.recover / arm_motors), so a power cycle is NOT
+    required -- but streaming zero torque from before power-on still avoids the
+    trip entirely.
 
     This streams zero torque (motor limp, no motion) to every motor at rate_hz and
     returns once each motor replies with no input-timeout latch. Run the script

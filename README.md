@@ -13,6 +13,8 @@ using the [`python-can`](https://python-can.readthedocs.io/) library.
 | `demo_motors.py` | Demo: moves motors id 1 and 2 to a target, one after another. |
 | `mac_can.py` | macOS libusb workaround so the `gs_usb` adapter opens without `sudo`. |
 | `can_smoke.py` | Health check: pings motors and prints temp/voltage/error (`python3 can_smoke.py 1 2`). |
+| `cantest_common.py` | Shared infra for the 12-motor test suite: `RoundRobinBus` non-blocking send/reply matcher, pacing, link-stats, CSV, stop-all. |
+| `t1_preflight.sh` … `t6_unplug_multi.py` | 12-motor bus check & stability test suite — see **12-motor test suite** below. |
 | `log/` | CSV-style feedback logs (`Test_log_<timestamp>.txt`). |
 
 ## Requirements
@@ -85,9 +87,49 @@ sudo ip link set can0 up type can bitrate 1000000
 > **Tip:** to bring `can0` up automatically when the adapter is plugged in,
 > add a udev rule at `/etc/udev/rules.d/90-can0.rules`:
 > ```
-> SUBSYSTEM=="net", ACTION=="add", KERNEL=="can0", RUN+="/sbin/ip link set can0 up type can bitrate 1000000"
+> SUBSYSTEM=="net", ACTION=="add", KERNEL=="can0", RUN+="/bin/sh -c '/sbin/ip link set can0 txqueuelen 1000; /sbin/ip link set can0 up type can bitrate 1000000 restart-ms 100'"
 > ```
 > then `sudo udevadm control --reload`.
+> `txqueuelen 1000` matters at 12-motor rates (the default queue of 10 overflows
+> instantly); `restart-ms 100` auto-recovers the controller from bus-off.
+
+## 12-motor test suite
+
+Connection check + stability tests for 12 motors (ids 1–12) on one bus. Run in
+order; each script prints a PASS/FAIL verdict and writes a CSV to `log/`.
+Watch the wire from a second terminal during T3–T6:
+`candump -td -e can0,#FFFFFFFF` and `canbusload can0@1000000 -r`.
+
+```bash
+bash t1_preflight.sh                  # link up @1M, qlen 1000; termination notes
+python3 t2read.py                     # if T2 fails / ids not yet 1-12: scan ids
+                                      # 1-32, dump decoded state per responder;
+                                      # --watch 1 keeps re-reading while wiring
+python3 t2_ping_scan.py               # all 12 enumerate; temp/voltage/errors
+python3 t3_rate_sweep.py --step-seconds 30 --probe-broadcast
+                                      # max clean rate; NO MOTION
+python3 t3b_broadcast_probe.py --stream-seconds 10
+                                      # 0x280/1/2 broadcast: supported? and does
+                                      # it feed the 10 ms input protection?
+python3 t4_watchdog_trip.py --motor-id 1
+                                      # ONE motor SPINS: measures the real
+                                      # input-protection window + recovery path
+python3 t3_rate_sweep.py --rates <max_clean> --step-seconds 60   # confirm
+python3 t5_motion_soak.py --rate <max_clean_minus_one_step> --minutes 5
+                                      # ALL 12 MOVE (small sinusoid)
+python3 t6_unplug_multi.py --rate 200 # optional: unplug 1 motor mid-run
+```
+
+**Why the rate sweep matters:** 12 motors × 400 Hz × 2 frames (cmd + reply)
+= 9,600 frames/s, but a 1 Mbit/s bus carries only ~8,000–8,300 standard
+8-byte frames/s — 400 Hz/motor cannot fit on one bus with request-reply.
+T3 measures the actual ceiling (expect ~250–330 Hz) and reports the options:
+accept the ceiling, split into 2 buses × 6 motors, or (if the firmware
+supports it — `--probe-broadcast`) the 0x280 multi-motor command.
+
+The suite never uses `LKMotor`'s blocking request-reply methods in multi-motor
+loops — `_receive_response()` discards other motors' replies. All interleaved
+traffic goes through `cantest_common.RoundRobinBus` instead.
 
 ## Running
 
